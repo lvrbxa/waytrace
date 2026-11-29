@@ -28,6 +28,8 @@ final class Engine: NSObject, ObservableObject, CLLocationManagerDelegate {
     private var lastEvent: [String: Bool] = [:]
     private var collected: [CLLocation] = []
     private var collectCont: CheckedContinuation<CLLocation?, Never>?
+    private var collectStart = Date.distantPast
+    private var confirmStart = Date.distantPast
     private var k: Konst { Prefs.config.k }
     private var places: [Place] { Prefs.config.places }
 
@@ -148,11 +150,17 @@ final class Engine: NSObject, ObservableObject, CLLocationManagerDelegate {
     // iOSに起こされたとき（停止・省電力）: 2点測って、2点とも円の外なら移動へ
     private func wake(_ g: String, why: String) async {
         guard state != 2 else { return }
-        if confirming { Log.w("確認の途中の知らせ（無視）: \(why)"); return }
-        if g == "s", Date().timeIntervalSince(confirmEnd) < 60 { return }
+        if confirming {
+            // 2分を超えて残った確認は止まったとみなし、この知らせで確認し直す
+            if Date().timeIntervalSince(confirmStart) <= 120 { Log.w("確認の途中の知らせ（無視）: \(why)"); return }
+            Log.w("確認が\(Int(Date().timeIntervalSince(confirmStart)))秒止まっていたので外す")
+        } else if g == "s", Date().timeIntervalSince(confirmEnd) < 60 { return }
         Log.w("起こされた: \(why)")
         confirming = true
-        defer { confirming = false; confirmEnd = Date() }
+        confirmStart = Date()
+        let mine = confirmStart
+        // 外された古い確認が後から終わっても、新しい確認の印は消さない
+        defer { if confirmStart == mine { confirming = false; confirmEnd = Date() } }
         guard let a = await measureOne(g), let b = await measureOne(g) else { return }
         if Logic.confirmMove(a, b, k: k, places: places) {
             apply(2, reason: "確認の2点が円の外")
@@ -177,6 +185,7 @@ final class Engine: NSObject, ObservableObject, CLLocationManagerDelegate {
 
     private func collect() async -> CLLocation? {
         collected = []
+        collectStart = Date()
         lm.desiredAccuracy = kCLLocationAccuracyBest
         lm.distanceFilter = kCLDistanceFilterNone
         lm.startUpdatingLocation()
@@ -200,6 +209,8 @@ final class Engine: NSObject, ObservableObject, CLLocationManagerDelegate {
 
     // 1点測って送信へ渡す。at: 送る時刻（外出のショートカット）
     private func measureOne(_ g: String, at: Int? = nil) async -> Sample? {
+        // 測位は1つずつ。重なると先に待っていた側が戻らなくなるので、前の測位が終わるのを待つ
+        while measuring { try? await Task.sleep(nanoseconds: 200_000_000) }
         measuring = true
         defer { measuring = false }
         guard let loc = await collect() else { Log.w("測れなかった（きっかけ \(g)）"); return nil }
@@ -305,8 +316,11 @@ final class Engine: NSObject, ObservableObject, CLLocationManagerDelegate {
     nonisolated func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
         MainActor.assumeIsolated {
             if collectCont != nil {
-                collected += locations
-                if locations.contains(where: { $0.horizontalAccuracy >= 0 && $0.horizontalAccuracy <= k.acc }) { finishCollect() }
+                // 測り始めより前に取られた位置（iOSが手元に残していた古い位置）は使わない
+                let newLocs = locations.filter { $0.timestamp >= collectStart.addingTimeInterval(-1) }
+                if newLocs.count < locations.count { Log.w("古い位置を捨てた \(locations.count - newLocs.count)件") }
+                collected += newLocs
+                if newLocs.contains(where: { $0.horizontalAccuracy >= 0 && $0.horizontalAccuracy <= k.acc }) { finishCollect() }
                 return
             }
             if state == 2 { watchdog(); return }
