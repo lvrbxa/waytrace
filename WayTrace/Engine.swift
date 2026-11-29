@@ -29,6 +29,8 @@ final class Engine: NSObject, ObservableObject, CLLocationManagerDelegate {
     private var collected: [CLLocation] = []
     private var collectCont: CheckedContinuation<CLLocation?, Never>?
     private var collectStart = Date.distantPast
+    private var collectID = 0
+    private var confirmTask = UIBackgroundTaskIdentifier.invalid
     private var confirmStart = Date.distantPast
     private var k: Konst { Prefs.config.k }
     private var places: [Place] { Prefs.config.places }
@@ -161,6 +163,15 @@ final class Engine: NSObject, ObservableObject, CLLocationManagerDelegate {
         let mine = confirmStart
         // 外された古い確認が後から終わっても、新しい確認の印は消さない
         defer { if confirmStart == mine { confirming = false; confirmEnd = Date() } }
+        // 確認の間はアプリが眠らないようiOSに頼む。時間切れでも必ず終える（終えないと強制終了される）
+        endConfirmTask()
+        confirmTask = UIApplication.shared.beginBackgroundTask(withName: "confirm") {
+            MainActor.assumeIsolated {
+                Log.w("確認の作業時間が切れた")
+                Engine.shared.endConfirmTask()
+            }
+        }
+        defer { if confirmStart == mine { endConfirmTask() } }
         guard let a = await measureOne(g), let b = await measureOne(g) else { return }
         if Logic.confirmMove(a, b, k: k, places: places) {
             apply(2, reason: "確認の2点が円の外")
@@ -169,6 +180,12 @@ final class Engine: NSObject, ObservableObject, CLLocationManagerDelegate {
         } else if state == 1 {
             await setFollow(b.la, b.lo)
         }
+    }
+
+    private func endConfirmTask() {
+        guard confirmTask != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(confirmTask)
+        confirmTask = .invalid
     }
 
     // MARK: 測位
@@ -186,6 +203,8 @@ final class Engine: NSObject, ObservableObject, CLLocationManagerDelegate {
     private func collect() async -> CLLocation? {
         collected = []
         collectStart = Date()
+        collectID += 1
+        let id = collectID
         lm.desiredAccuracy = kCLLocationAccuracyBest
         lm.distanceFilter = kCLDistanceFilterNone
         lm.startUpdatingLocation()
@@ -194,7 +213,8 @@ final class Engine: NSObject, ObservableObject, CLLocationManagerDelegate {
             collectCont = c
             Task { @MainActor in
                 try? await Task.sleep(nanoseconds: wait)
-                self.finishCollect()
+                // 早く終わった前の測位の待ちが、後の測位を打ち切らないようにする
+                if self.collectID == id { self.finishCollect() }
             }
         }
         coarse()
